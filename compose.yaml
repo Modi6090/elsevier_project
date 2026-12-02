@@ -1,0 +1,82 @@
+x-backend: &backend
+  build: ./backend
+  environment:
+    DATABASE_URL: postgresql+psycopg://researchiq:${POSTGRES_PASSWORD:-researchiq-local}@db/researchiq
+    REDIS_URL: redis://redis:6379/0
+    STORAGE_DIR: /data/papers
+    AI_PROVIDER: ${AI_PROVIDER:-mock}
+    AI_BASE_URL: ${AI_BASE_URL:-https://api.openai.com/v1}
+    AI_API_KEY: ${AI_API_KEY:-}
+    AI_CHAT_MODEL: ${AI_CHAT_MODEL:-}
+    WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000}
+    AI_EMBEDDING_MODEL: ${AI_EMBEDDING_MODEL:-}
+    SESSION_SECURE: ${SESSION_SECURE:-false}
+  volumes:
+    - papers:/data/papers
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: researchiq
+      POSTGRES_DB: researchiq
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-researchiq-local}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "researchiq", "-d", "researchiq"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+  worker:
+    <<: *backend
+    command: ["python", "-m", "researchiq.worker"]
+    mem_limit: 768m
+    pids_limit: 128
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  api:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  web:
+    build: ./frontend
+    environment:
+      API_ORIGIN: http://api:8000
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+volumes:
+  postgres:
+  papers:
